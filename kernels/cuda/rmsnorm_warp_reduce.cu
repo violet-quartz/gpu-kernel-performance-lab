@@ -76,28 +76,33 @@ void launch_rmsnorm(
     rmsnorm_kernel<<<M, threads, 0, stream>>>(x, weight, out, N, eps);
 }
 
-torch::Tensor rmsnorm_forward(
+void rmsnorm_forward_into(
     const torch::Tensor& x,
     const torch::Tensor& weight,
+    torch::Tensor& out,
     double eps
 ) {
-    TORCH_CHECK(x.is_cuda() && weight.device() == x.device(),
-                "x and weight must be on the same CUDA device");
-    TORCH_CHECK(x.scalar_type() == at::kHalf && weight.scalar_type() == at::kHalf,
-                "x and weight must be float16");
-    TORCH_CHECK(x.dim() == 2 && weight.dim() == 1 &&
-                x.size(1) == weight.size(0) && x.size(1) > 0,
-                "expected x[M, N] and weight[N] with N > 0");
-    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(),
-                "x and weight must be contiguous");
-
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && out.device() == x.device(),
+                "x, weight and out must be on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kHalf &&
+                weight.scalar_type() == at::kHalf && out.scalar_type() == at::kHalf,
+                "x, weight and out must be float16");
+    TORCH_CHECK(x.dim() == 2 && weight.dim() == 1 && out.dim() == 2 &&
+                x.size(1) == weight.size(0) && x.size(1) > 0 &&
+                x.sizes() == out.sizes(),
+                "expected x[M, N], weight[N] and out[M, N] with N > 0");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() && out.is_contiguous(),
+                "x, weight and out must be contiguous");
+    TORCH_CHECK(at::get_overlap_status(out, x) == at::MemOverlapStatus::No,
+                "out must not overlap x");
+    TORCH_CHECK(at::get_overlap_status(out, weight) == at::MemOverlapStatus::No,
+                "out must not overlap weight");
     TORCH_CHECK(x.size(0) <= std::numeric_limits<int>::max(),
                 "too many rows for a one-block-per-row launch");
 
     const c10::cuda::CUDAGuard guard(x.device());
-    auto out = torch::empty_like(x);
     if (x.size(0) == 0) {
-        return out;
+        return;
     }
 
     const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
@@ -111,9 +116,19 @@ torch::Tensor rmsnorm_forward(
         stream.stream()
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor rmsnorm_forward(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    double eps
+) {
+    auto out = torch::empty_like(x);
+    rmsnorm_forward_into(x, weight, out, eps);
     return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("forward", &rmsnorm_forward);
+    m.def("forward_into", &rmsnorm_forward_into);
 }
