@@ -4,25 +4,29 @@
 #include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <limits>
+
+constexpr int threads = 128;
 
 __global__ void rmsnorm_kernel(
     const __half* x, // [M, N]
     const __half* weight, //[N]
     __half* out, // [M, N]
-    int N,
+    int64_t N,
     float eps
 ) {
-    const int row = blockIdx.x;
+    const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
     const __half* x_row = x + row * N;
     __half* out_row = out + row * N;
 
     float sum_sq = 0.0f;
-    for (int col = tid; col < N; col += blockDim.x) {
+    for (int64_t col = tid; col < N; col += blockDim.x) {
         const float v = __half2float(x_row[col]);
         sum_sq += v * v;
     }
-    __shared__ float partial[128];
+    __shared__ float partial[threads];
     partial[tid] = sum_sq;
     __syncthreads();
 
@@ -34,11 +38,20 @@ __global__ void rmsnorm_kernel(
     }
 
     const float inv_rms = rsqrtf(partial[0] / N + eps);
-    for (int col = tid; col < N; col += blockDim.x) {
+    for (int64_t col = tid; col < N; col += blockDim.x) {
         const float v = __half2float(x_row[col]);
         const float w = __half2float(weight[col]);
         out_row[col] = __float2half_rn(v * inv_rms * w);
     }
+}
+
+void launch_rmsnorm(
+    const __half* x, const __half* weight, __half* out,
+    int M, int64_t N, float eps, cudaStream_t stream
+) {
+    if (M == 0) return;
+
+    rmsnorm_kernel<<<M, threads, 0, stream>>>(x, weight, out, N, eps);
 }
 
 torch::Tensor rmsnorm_forward(
@@ -56,6 +69,9 @@ torch::Tensor rmsnorm_forward(
     TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(),
                 "x and weight must be contiguous");
 
+    TORCH_CHECK(x.size(0) <= std::numeric_limits<int>::max(),
+                "too many rows for a one-block-per-row launch");
+
     const c10::cuda::CUDAGuard guard(x.device());
     auto out = torch::empty_like(x);
     if (x.size(0) == 0) {
@@ -63,12 +79,14 @@ torch::Tensor rmsnorm_forward(
     }
 
     const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
-    rmsnorm_kernel<<<x.size(0), 128, 0, stream.stream()>>>(
+    launch_rmsnorm(
         reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
         reinterpret_cast<const __half*>(weight.data_ptr<at::Half>()),
         reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+        static_cast<int>(x.size(0)),
         x.size(1),
-        static_cast<float>(eps)
+        static_cast<float>(eps),
+        stream.stream()
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
